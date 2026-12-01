@@ -1,6 +1,7 @@
 import math
 import struct
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -101,6 +102,64 @@ class SplitRoutedWeight:
     transposed_scale_storage_table: torch.Tensor | None = None
     transposed_scale_tensors: tuple[torch.Tensor, ...] | None = None
     native_columnwise: bool = False
+
+
+# Expert descriptor helpers: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# The caller owns the data allocations and keeps them alive throughout forward and backward.
+# Their order here defines the physical expert slots consumed by the kernels.
+_MXFP8Expert = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]
+
+
+def split_grouped_routed_weight(grouped: torch.Tensor | _MXFP8Expert) -> tuple[torch.Tensor | _MXFP8Expert, ...]:
+    """Expose each BF16 or native-columnwise MXFP8 expert in grouped storage as a zero-copy view.
+
+    MXFP8 payloads have a leading expert dimension. Each tcgen05-layout scale buffer consists
+    of equally sized contiguous expert segments along dimension zero.
+    """
+    if isinstance(grouped, torch.Tensor):
+        return grouped.unbind(0)
+    row, row_scale, col, col_scale, native_columnwise = grouped
+    if not native_columnwise:
+        raise ValueError("grouped MXFP8 expert weights must use native-columnwise storage")
+    count = row.size(0)
+    if count == 0 or col.size(0) != count or any(
+        scales.size(0) == 0 or scales.size(0) % count for scales in (row_scale, col_scale)
+    ):
+        raise ValueError("grouped row and column weights and scales must cover the same experts")
+    return tuple(
+        (r, rs, c, cs, True)
+        for r, rs, c, cs in zip(row.unbind(), row_scale.chunk(count), col.unbind(), col_scale.chunk(count), strict=True)
+    )
+
+
+def make_split_routed_weight(members: Sequence[torch.Tensor | _MXFP8Expert]) -> SplitRoutedWeight:
+    """Build hardware descriptor tables in the supplied expert order, without copying weight payloads.
+
+    BF16 members are individual expert tensors; native-columnwise MXFP8 members are
+    (row data, row scales, column data, column scales, True). The descriptor retains the
+    swizzled scales. Callers retain the expert weights for the lifetime of the descriptor.
+    """
+    from . import ops
+
+    if len(members) == 0:
+        raise ValueError("at least one expert weight is required")
+    first = members[0]
+    if isinstance(first, torch.Tensor):
+        if not all(isinstance(member, torch.Tensor) for member in members):
+            raise ValueError("all expert weights must use the same representation")
+        return SplitRoutedWeight(data=first, storage_table=ops.make_routed_weight_storage_table_bf16(list(members)))
+    if any(not isinstance(member, tuple) or len(member) != 5 or member[4] is not True for member in members):
+        raise ValueError("all MXFP8 expert weights must provide native-columnwise storage and scales")
+    row, row_scales, col, col_scales, _ = zip(*members, strict=True)
+    return SplitRoutedWeight(
+        data=row[0], storage_table=ops.make_routed_weight_storage_table_mxfp8(list(row)),
+        scale=row_scales[0], scale_storage_table=ops.make_routed_scale_storage_table(list(row_scales)),
+        scale_tensors=row_scales, transposed_data=col[0],
+        transposed_storage_table=ops.make_routed_weight_storage_table_mxfp8(list(col)),
+        transposed_scale=col_scales[0],
+        transposed_scale_storage_table=ops.make_routed_scale_storage_table(list(col_scales)),
+        transposed_scale_tensors=col_scales, native_columnwise=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)

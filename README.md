@@ -167,6 +167,22 @@ The default `max_local_tokens=None` caches a workspace for each distinct
 length. With a configured bound, an input above it raises an error.
 `macrobatch_size` independently controls the kernel's internal token ring.
 
+### Per-expert storage
+
+Pass independently allocated BF16 weights or native-columnwise MXFP8 weights to
+`functional.make_split_routed_weight(members)` in the physical expert-slot order.
+If several experts share a grouped allocation, obtain their zero-copy views first:
+
+```python
+experts = functional.split_grouped_routed_weight(grouped_fc1)
+fc1 = functional.make_split_routed_weight([experts[1], experts[0]])
+```
+
+Use the same descriptor for the gate and up arguments when FC1 contains both.
+Keep every payload allocation alive through backward. The descriptor retains its
+MXFP8 scale tensors. A quantized member is `(row, row_scale, col, col_scale, True)`
+with the columnwise payload in the original logical matrix shape.
+
 ### MXFP8
 
 To run MoK in MXFP8 mode, pass the activations as-is in BF16 while prequantizing the weights to MXFP8. We *could* quantize the weights inside our kernels, but prequantizing leaves better opportunities for things like FSDP, so we keep it separate and provide the `mxfp8_quantize(...)` function at the ops layer so you can prequantize the weights yourself.
