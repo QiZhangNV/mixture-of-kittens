@@ -9,6 +9,29 @@ from mok import functional, ops
 from .utils import BF16_TOLERANCE, MXFP8_TOLERANCE, check_correctness, generate_inputs, ungated_backward_gradients
 
 
+def test_split_grouped_weight_exposes_expert_slices():
+    row = torch.arange(48).reshape(2, 4, 6)
+    column = (row + 1).contiguous()
+    row_scale = torch.arange(12).reshape(6, 2)
+    column_scale = torch.arange(20).reshape(10, 2)
+    members = functional.split_grouped_routed_weight((row, row_scale, column, column_scale, True))
+    bf16_members = functional.split_grouped_routed_weight(row.bfloat16())
+    for i, (r, rs, c, cs, native) in enumerate(members):
+        assert native
+        assert (r.data_ptr(), rs.data_ptr(), c.data_ptr(), cs.data_ptr()) == (
+            row[i].data_ptr(), row_scale[3*i].data_ptr(), column[i].data_ptr(), column_scale[5*i].data_ptr()
+        )
+        torch.testing.assert_close(bf16_members[i], r.bfloat16())
+    with pytest.raises(ValueError, match="same experts"):
+        functional.split_grouped_routed_weight((row, row_scale[:-1], column, column_scale, True))
+    with pytest.raises(ValueError, match="native-columnwise"):
+        functional.split_grouped_routed_weight((row, row_scale, column, column_scale, False))
+    with pytest.raises(ValueError, match="at least one"):
+        functional.make_split_routed_weight(())
+    with pytest.raises(ValueError, match="same representation"):
+        functional.make_split_routed_weight((bf16_members[0], members[1]))
+
+
 def _current_cuda_context() -> int | None:
     driver = ctypes.CDLL("libcuda.so.1")
     driver.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
@@ -138,42 +161,11 @@ def test_split_routed_weights_match_dense(
             True,
         )
 
-        fc1_row, fc1_scale, fc1_col, fc1_col_scale = _quantize_experts(fc1_experts)
-        down_row, down_scale, down_col, down_col_scale = _quantize_experts(down_experts)
-        fc1_row_table = ops.make_routed_weight_storage_table_mxfp8(fc1_row)
-        fc1_col_table = ops.make_routed_weight_storage_table_mxfp8(fc1_col)
-        down_row_table = ops.make_routed_weight_storage_table_mxfp8(down_row)
-        down_col_table = ops.make_routed_weight_storage_table_mxfp8(down_col)
-        fc1_scale_table = ops.make_routed_scale_storage_table(fc1_scale)
-        fc1_col_scale_table = ops.make_routed_scale_storage_table(fc1_col_scale)
-        down_scale_table = ops.make_routed_scale_storage_table(down_scale)
-        down_col_scale_table = ops.make_routed_scale_storage_table(down_col_scale)
-        split_fc1 = functional.SplitRoutedWeight(
-            data=fc1_row[0],
-            storage_table=fc1_row_table,
-            scale=fc1_scale[0],
-            scale_storage_table=fc1_scale_table,
-            scale_tensors=tuple(fc1_scale),
-            transposed_data=fc1_col[0],
-            transposed_scale=fc1_col_scale[0],
-            transposed_storage_table=fc1_col_table,
-            transposed_scale_storage_table=fc1_col_scale_table,
-            transposed_scale_tensors=tuple(fc1_col_scale),
-            native_columnwise=True,
-        )
-        split_down = functional.SplitRoutedWeight(
-            data=down_row[0],
-            storage_table=down_row_table,
-            scale=down_scale[0],
-            scale_storage_table=down_scale_table,
-            scale_tensors=tuple(down_scale),
-            transposed_data=down_col[0],
-            transposed_scale=down_col_scale[0],
-            transposed_storage_table=down_col_table,
-            transposed_scale_storage_table=down_col_scale_table,
-            transposed_scale_tensors=tuple(down_col_scale),
-            native_columnwise=True,
-        )
+        # These lists own the quantized payloads through the two kernel calls.
+        fc1_parts = _quantize_experts(fc1_experts)
+        down_parts = _quantize_experts(down_experts)
+        split_fc1 = functional.make_split_routed_weight([(*parts, True) for parts in zip(*fc1_parts, strict=True)])
+        split_down = functional.make_split_routed_weight([(*parts, True) for parts in zip(*down_parts, strict=True)])
         tolerance = MXFP8_TOLERANCE
     else:
         dense_forward_gate = routed_fc1
@@ -182,10 +174,8 @@ def test_split_routed_weights_match_dense(
         dense_backward_gate = routed_fc1
         dense_backward_up = routed_fc1
         dense_backward_down = w_routed_down
-        fc1_table = ops.make_routed_weight_storage_table_bf16(fc1_experts)
-        down_table = ops.make_routed_weight_storage_table_bf16(down_experts)
-        split_fc1 = functional.SplitRoutedWeight(fc1_experts[0], fc1_table)
-        split_down = functional.SplitRoutedWeight(down_experts[0], down_table)
+        split_fc1 = functional.make_split_routed_weight(fc1_experts)
+        split_down = functional.make_split_routed_weight(down_experts)
         tolerance = BF16_TOLERANCE
 
     schedule = functional.build_schedule(

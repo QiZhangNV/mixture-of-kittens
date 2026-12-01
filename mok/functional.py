@@ -1,7 +1,8 @@
 import math
 import struct
 import weakref
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -40,6 +41,7 @@ class MoKConfig:
     macrobatch_size: int = 131072
     schedule_capacity_multiplier: float = 0.5
     all_gather_top_experts_chunk_bytes: int = 2048
+    max_local_tokens: int | None = None  # optional symmetric workspace capacity per EP rank
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +102,64 @@ class SplitRoutedWeight:
     transposed_scale_storage_table: torch.Tensor | None = None
     transposed_scale_tensors: tuple[torch.Tensor, ...] | None = None
     native_columnwise: bool = False
+
+
+# Expert descriptor helpers: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# The caller owns the data allocations and keeps them alive throughout forward and backward.
+# Their order here defines the physical expert slots consumed by the kernels.
+_MXFP8Expert = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]
+
+
+def split_grouped_routed_weight(grouped: torch.Tensor | _MXFP8Expert) -> tuple[torch.Tensor | _MXFP8Expert, ...]:
+    """Expose each BF16 or native-columnwise MXFP8 expert in grouped storage as a zero-copy view.
+
+    MXFP8 payloads have a leading expert dimension. Each tcgen05-layout scale buffer consists
+    of equally sized contiguous expert segments along dimension zero.
+    """
+    if isinstance(grouped, torch.Tensor):
+        return grouped.unbind(0)
+    row, row_scale, col, col_scale, native_columnwise = grouped
+    if not native_columnwise:
+        raise ValueError("grouped MXFP8 expert weights must use native-columnwise storage")
+    count = row.size(0)
+    if count == 0 or col.size(0) != count or any(
+        scales.size(0) == 0 or scales.size(0) % count for scales in (row_scale, col_scale)
+    ):
+        raise ValueError("grouped row and column weights and scales must cover the same experts")
+    return tuple(
+        (r, rs, c, cs, True)
+        for r, rs, c, cs in zip(row.unbind(), row_scale.chunk(count), col.unbind(), col_scale.chunk(count), strict=True)
+    )
+
+
+def make_split_routed_weight(members: Sequence[torch.Tensor | _MXFP8Expert]) -> SplitRoutedWeight:
+    """Build hardware descriptor tables in the supplied expert order, without copying weight payloads.
+
+    BF16 members are individual expert tensors; native-columnwise MXFP8 members are
+    (row data, row scales, column data, column scales, True). The descriptor retains the
+    swizzled scales. Callers retain the expert weights for the lifetime of the descriptor.
+    """
+    from . import ops
+
+    if len(members) == 0:
+        raise ValueError("at least one expert weight is required")
+    first = members[0]
+    if isinstance(first, torch.Tensor):
+        if not all(isinstance(member, torch.Tensor) for member in members):
+            raise ValueError("all expert weights must use the same representation")
+        return SplitRoutedWeight(data=first, storage_table=ops.make_routed_weight_storage_table_bf16(list(members)))
+    if any(not isinstance(member, tuple) or len(member) != 5 or member[4] is not True for member in members):
+        raise ValueError("all MXFP8 expert weights must provide native-columnwise storage and scales")
+    row, row_scales, col, col_scales, _ = zip(*members, strict=True)
+    return SplitRoutedWeight(
+        data=row[0], storage_table=ops.make_routed_weight_storage_table_mxfp8(list(row)),
+        scale=row_scales[0], scale_storage_table=ops.make_routed_scale_storage_table(list(row_scales)),
+        scale_tensors=row_scales, transposed_data=col[0],
+        transposed_storage_table=ops.make_routed_weight_storage_table_mxfp8(list(col)),
+        transposed_scale=col_scales[0],
+        transposed_scale_storage_table=ops.make_routed_scale_storage_table(list(col_scales)),
+        transposed_scale_tensors=col_scales, native_columnwise=True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +239,27 @@ class MoKWorkspace:
     barrier_buffer_ptrs: list[int]                    # (ep_size,) uintptr64
     barrier_buffer_multicast_ptr: int                 # () uintptr64
     barrier_target: torch.Tensor                      # (1,) int32
+
+    def _for_tokens(self, num_local_tokens: int) -> "MoKWorkspace":
+        """Expose the active, contiguous prefix without modifying outstanding forward contexts."""
+        if num_local_tokens == self.num_local_tokens:
+            return self
+        routed_rows = num_local_tokens * self.topk
+        # The multicast kernel writes rank r at r * N * topk. A slice on the
+        # token dimension of [EP, capacity, topk] would retain the wrong rank stride.
+        gathered = self.all_gather_top_experts_buffer.view(-1, self.topk)[:self.ep_size * num_local_tokens]
+        return replace(
+            self,
+            num_local_tokens=num_local_tokens,
+            schedule_capacity=(self.schedule_capacity // self.num_local_tokens) * num_local_tokens,
+            x_buffer=self.x_buffer[:num_local_tokens],
+            combine_buffer=self.combine_buffer[:routed_rows],
+            d_y_buffer=self.d_y_buffer[:num_local_tokens],
+            d_x_routed_buffer=self.d_x_routed_buffer[:routed_rows],
+            router_weight_buffer=self.router_weight_buffer[:num_local_tokens],
+            d_router_weight_buffer=self.d_router_weight_buffer[:num_local_tokens],
+            all_gather_top_experts_buffer=gathered.view(self.ep_size, num_local_tokens, self.topk),
+        )
 
 
 _WORKSPACE_CACHE: dict[tuple[str, int, int, int, int, int], MoKWorkspace] = {}
@@ -430,6 +511,12 @@ def validate_workspace_args(
         raise ValueError("num_local_tokens must be an integer at least 512")
     if num_local_tokens % 256 != 0:
         raise ValueError("num_local_tokens must be divisible by 256")
+    if config.max_local_tokens is not None:
+        capacity = config.max_local_tokens
+        if type(capacity) is not int or capacity < 512 or capacity % 256 != 0:
+            raise ValueError("max_local_tokens must be an integer at least 512 and divisible by 256")
+        if num_local_tokens > capacity:
+            raise ValueError(f"num_local_tokens ({num_local_tokens}) exceeds max_local_tokens ({capacity})")
     if type(hidden_size) is not int or hidden_size <= 0:
         raise ValueError("hidden_size must be a positive integer")
     if hidden_size < 256 or hidden_size % 128 != 0:
@@ -473,6 +560,21 @@ def create_workspace(
     Outputs:
         workspace: MoKWorkspace
     """
+    backing = _allocate_workspace(
+        config, group, device=device, num_local_tokens=num_local_tokens, hidden_size=hidden_size, topk=topk
+    )
+    return backing._for_tokens(num_local_tokens)
+
+
+def _allocate_workspace(
+    config: MoKConfig,
+    group: dist.ProcessGroup,
+    *,
+    device: torch.device,
+    num_local_tokens: int,
+    hidden_size: int,
+    topk: int,
+) -> MoKWorkspace:
     validate_workspace_args(
         config,
         group,
@@ -489,16 +591,17 @@ def create_workspace(
     ep_size = dist.get_world_size(group=group)
     schedule_capacity_factor = max(2, math.ceil(ep_size * config.schedule_capacity_multiplier))
 
-    local_shape = torch.tensor([num_local_tokens, hidden_size, topk], dtype=torch.int64, device=device)
+    capacity = config.max_local_tokens or num_local_tokens
+    local_shape = torch.tensor([num_local_tokens, capacity, hidden_size, topk], dtype=torch.int64, device=device)
     gathered_shapes = torch.empty(ep_size * local_shape.numel(), dtype=torch.int64, device=device)
     dist.all_gather_into_tensor(gathered_shapes, local_shape, group=group)
     gathered_shapes = gathered_shapes.view(ep_size, local_shape.numel())
     if not torch.all(gathered_shapes == local_shape).item():  # .item() here is fine since this is one-time setup
-        raise ValueError("MoK requires identical token, hidden, and top-k shapes on every EP rank")
+        raise ValueError("MoK requires identical token counts, workspace capacities, hidden sizes, and top-k shapes on every EP rank")
     if ep_size > 1:
         symm_mem.enable_symm_mem_for_group(group_name)
 
-    schedule_capacity = num_local_tokens * topk * schedule_capacity_factor
+    schedule_capacity = capacity * topk * schedule_capacity_factor
 
     def allocate_buffer(*shape: int, dtype: torch.dtype, zero: bool = False) -> tuple[torch.Tensor, Any, list[int]]:
         if ep_size == 1:
@@ -516,16 +619,16 @@ def create_workspace(
             ptrs = [int(handle.buffer_ptrs[peer_rank]) for peer_rank in range(ep_size)]
         return buffer, handle, ptrs
 
-    x_buffer, x_buffer_handle, x_buffer_ptrs = allocate_buffer(num_local_tokens, hidden_size, dtype=torch.bfloat16)
-    combine_buffer, combine_buffer_handle, combine_buffer_ptrs = allocate_buffer(num_local_tokens * topk, hidden_size, dtype=torch.bfloat16)
-    d_y_buffer, d_y_buffer_handle, d_y_buffer_ptrs = allocate_buffer(num_local_tokens, hidden_size, dtype=torch.bfloat16)
-    d_x_routed_buffer, d_x_routed_buffer_handle, d_x_routed_buffer_ptrs = allocate_buffer(num_local_tokens * topk, hidden_size, dtype=torch.bfloat16)
-    router_weight_buffer, router_weight_buffer_handle, router_weight_buffer_ptrs = allocate_buffer(num_local_tokens, topk, dtype=torch.float32)
+    x_buffer, x_buffer_handle, x_buffer_ptrs = allocate_buffer(capacity, hidden_size, dtype=torch.bfloat16)
+    combine_buffer, combine_buffer_handle, combine_buffer_ptrs = allocate_buffer(capacity * topk, hidden_size, dtype=torch.bfloat16)
+    d_y_buffer, d_y_buffer_handle, d_y_buffer_ptrs = allocate_buffer(capacity, hidden_size, dtype=torch.bfloat16)
+    d_x_routed_buffer, d_x_routed_buffer_handle, d_x_routed_buffer_ptrs = allocate_buffer(capacity * topk, hidden_size, dtype=torch.bfloat16)
+    router_weight_buffer, router_weight_buffer_handle, router_weight_buffer_ptrs = allocate_buffer(capacity, topk, dtype=torch.float32)
     # Zeroed once: the backward kernels write only routed slots, so with zero_unrouted_router_grads=False an
     # unrouted slot reads back zero or a gradient an earlier call wrote there, never uninitialized memory.
-    d_router_weight_buffer, d_router_weight_buffer_handle, d_router_weight_buffer_ptrs = allocate_buffer(num_local_tokens, topk, dtype=torch.float32, zero=True)
+    d_router_weight_buffer, d_router_weight_buffer_handle, d_router_weight_buffer_ptrs = allocate_buffer(capacity, topk, dtype=torch.float32, zero=True)
 
-    all_gather_top_experts_buffer, all_gather_top_experts_buffer_handle, _ = allocate_buffer(ep_size, num_local_tokens, topk, dtype=torch.int32)
+    all_gather_top_experts_buffer, all_gather_top_experts_buffer_handle, _ = allocate_buffer(ep_size, capacity, topk, dtype=torch.int32)
     all_gather_top_experts_buffer_multicast_ptr = int(
         all_gather_top_experts_buffer.data_ptr()
         if all_gather_top_experts_buffer_handle is None
@@ -546,7 +649,7 @@ def create_workspace(
 
     workspace = MoKWorkspace(
         group_name=group_name, ep_rank=ep_rank, ep_size=ep_size, device=device,
-        num_local_tokens=num_local_tokens, hidden_size=hidden_size, topk=topk,
+        num_local_tokens=capacity, hidden_size=hidden_size, topk=topk,
         schedule_capacity=schedule_capacity,
         x_buffer=x_buffer, x_buffer_handle=x_buffer_handle, x_buffer_ptrs=x_buffer_ptrs,
         combine_buffer=combine_buffer, combine_buffer_handle=combine_buffer_handle,
@@ -644,18 +747,15 @@ def get_workspace(
     ep_size = dist.get_world_size(group=group)
     schedule_capacity_factor = max(2, math.ceil(ep_size * config.schedule_capacity_multiplier))
 
-    cache_key = (group_name, device_index, num_local_tokens, hidden_size, topk, schedule_capacity_factor)
-    workspace = _WORKSPACE_CACHE.get(cache_key)
-    if workspace is None:
-        workspace = create_workspace(
-            config,
-            group,
-            device=device,
-            num_local_tokens=num_local_tokens,
-            hidden_size=hidden_size,
-            topk=topk,
+    capacity = config.max_local_tokens or num_local_tokens
+    cache_key = (group_name, device_index, capacity, hidden_size, topk, schedule_capacity_factor)
+    backing = _WORKSPACE_CACHE.get(cache_key)
+    if backing is None:
+        backing = _allocate_workspace(
+            config, group, device=device, num_local_tokens=num_local_tokens, hidden_size=hidden_size, topk=topk
         )
-        _WORKSPACE_CACHE[cache_key] = workspace
+        _WORKSPACE_CACHE[cache_key] = backing
+    workspace = backing._for_tokens(num_local_tokens)
     if lookup_key is not None:
         _WORKSPACE_LOOKUP[lookup_key] = workspace
     return workspace
